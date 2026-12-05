@@ -15,7 +15,6 @@ export const login = async (req: Request, res: Response): Promise<any> => {
 
     const result = await loginService(credential, password, role);
     return res.status(result.status).json(result.data);
-    
   } catch (error) {
     console.error("Login Error:", error);
     return res.status(500).json({ success: false, message: "Internal Server Error" });
@@ -42,17 +41,6 @@ export const register = async (req: Request, res: Response): Promise<any> => {
     console.error("Register Error:", error);
     return res.status(500).json({ success: false, message: "Internal Server Error" });
   }
-};
-
-// Contoh Controller untuk Protected Route
-export const dashboard = async (req: Request, res: Response): Promise<any> => {
-  const authRequest = req as Request & { user?: unknown };
-
-  return res.status(200).json({
-    success: true,
-    message: "Selamat datang di dashboard rahasia!",
-    user: authRequest.user,
-  });
 };
 
 export const getMyProfile = async (req: Request, res: Response): Promise<any> => {

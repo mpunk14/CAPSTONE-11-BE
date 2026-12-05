@@ -24,7 +24,6 @@ app.use("/api/auth", authRoutes);
 app.use("/api/laporan", laporanRoutes);
 app.use("/api/menu", menuRoutes);
 app.use("/api/notifikasi", notifikasiRoutes);
-app.use("/api/notifications", notifikasiRoutes);
 app.use("/api/upload", uploadRoutes);
 app.use("/api", publicRoutes);
 app.use(errorMiddleware);

@@ -1,8 +1,10 @@
 import { Request, Response } from "express";
-import { and, desc, eq } from "drizzle-orm";
-import { db } from "../db/index"; 
+import { and, count, desc, eq } from "drizzle-orm";
+import { db } from "../db/index";
 import { mealDocumentation, menus, notifications, schoolReports, schools, sppg } from "../db/skema";
 import { isUuid } from "../utils/uuid";
+import { averageRating, createStudentCount, formatDateLabel } from "../utils/formatters";
+import { getAuthenticatedSchool, getParamString, invalidUuidResponse } from "../utils/request";
 
 type SchoolRow = typeof schools.$inferSelect;
 type SppgRow = typeof sppg.$inferSelect;
@@ -10,36 +12,6 @@ type MenuRow = typeof menus.$inferSelect;
 type ReportRow = typeof schoolReports.$inferSelect;
 type DocumentationRow = typeof mealDocumentation.$inferSelect;
 type NotificationRow = typeof notifications.$inferSelect;
-
-const formatDateLabel = (dateValue: string | Date) => {
-  const date = new Date(dateValue);
-  if (Number.isNaN(date.getTime())) return "-";
-  return date.toLocaleDateString("id-ID", {
-    weekday: "long",
-    day: "2-digit",
-    month: "long",
-  });
-};
-
-const createStudentCount = (school: SchoolRow) => {
-  if (typeof school.studentCount === "number") return school.studentCount;
-  const seed = Number(school.npsn.slice(-2));
-  return Number.isFinite(seed) ? 300 + seed * 4 : 360;
-};
-
-const averageRating = (reports: ReportRow[], fallback = 4.8) => {
-  const ratings = reports
-    .map((report) => report.rating)
-    .filter((rating): rating is number => typeof rating === "number");
-
-  if (!ratings.length) return fallback;
-  const total = ratings.reduce((sum, rating) => sum + rating, 0);
-  return Number((total / ratings.length).toFixed(1));
-};
-
-const getLatestMenu = (menuRows: MenuRow[]) => {
-  return [...menuRows].sort((a, b) => String(b.menuDate).localeCompare(String(a.menuDate)))[0] ?? null;
-};
 
 const getTodayIsoDateWib = () => {
   const formatter = new Intl.DateTimeFormat("en-CA", {
@@ -77,41 +49,28 @@ const toIsoDate = (value: string | Date | null | undefined): string | null => {
   return null;
 };
 
+const hasMenuContent = (menu: MenuRow | null | undefined) =>
+  Boolean(menu?.rice && String(menu.rice).trim()) ||
+  Boolean(menu?.sideDish && String(menu.sideDish).trim()) ||
+  Boolean(menu?.fruit && String(menu.fruit).trim());
+
 const getTodayMenu = (menuRows: MenuRow[]) => {
   const todayIso = getTodayIsoDateWib();
   const todayMenus = menuRows.filter((menu) => toIsoDate(menu.menuDate) === todayIso);
   if (!todayMenus.length) return null;
 
   // Prioritaskan menu yang benar-benar berisi nama hidangan.
-  const withContent = todayMenus.filter(
-    (menu) =>
-      Boolean(menu.rice && String(menu.rice).trim()) ||
-      Boolean(menu.sideDish && String(menu.sideDish).trim()) ||
-      Boolean(menu.fruit && String(menu.fruit).trim()),
-  );
-
+  const withContent = todayMenus.filter(hasMenuContent);
   const pickFrom = withContent.length ? withContent : todayMenus;
   return [...pickFrom].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0] ?? null;
 };
 
 const getBestMenuForDisplay = (menuRows: MenuRow[]) => {
   const todayMenu = getTodayMenu(menuRows);
-  const hasContent =
-    todayMenu &&
-    (Boolean(todayMenu.rice && String(todayMenu.rice).trim()) ||
-      Boolean(todayMenu.sideDish && String(todayMenu.sideDish).trim()) ||
-      Boolean(todayMenu.fruit && String(todayMenu.fruit).trim()));
-
-  if (hasContent) return todayMenu;
+  if (hasMenuContent(todayMenu)) return todayMenu;
 
   // Fallback: ambil menu terbaru yang punya isi agar tidak menampilkan "-" semua.
-  const validMenus = menuRows.filter(
-    (menu) =>
-      Boolean(menu.rice && String(menu.rice).trim()) ||
-      Boolean(menu.sideDish && String(menu.sideDish).trim()) ||
-      Boolean(menu.fruit && String(menu.fruit).trim()),
-  );
-
+  const validMenus = menuRows.filter(hasMenuContent);
   return [...validMenus].sort((a, b) => String(b.menuDate).localeCompare(String(a.menuDate)))[0] ?? null;
 };
 
@@ -227,10 +186,7 @@ const enrichSchool = (
 
 const getSchoolOrResponse = async (id: string, res: Response) => {
   if (!isUuid(id)) {
-    res.status(400).json({
-      success: false,
-      message: "Format ID Sekolah tidak valid",
-    });
+    invalidUuidResponse(res, "ID Sekolah");
     return null;
   }
 
@@ -246,84 +202,36 @@ const getSchoolOrResponse = async (id: string, res: Response) => {
   return school;
 };
 
-// GET semua data sekolah
-export const getAllSekolah = async (req: Request, res: Response): Promise<any> => {
-  try {
-    const [schoolRows, sppgRows, menuRows, reportRows] = await Promise.all([
-      db.select().from(schools),
-      db.select().from(sppg),
-      db.select().from(menus),
-      db.select().from(schoolReports),
-    ]);
-
-    const sppgById = new Map(sppgRows.map((item) => [item.id, item]));
-    const menusBySppgId = new Map<string, MenuRow[]>();
-    for (const menu of menuRows) {
-      menusBySppgId.set(menu.sppgId, [...(menusBySppgId.get(menu.sppgId) ?? []), menu]);
-    }
-
-    const reportsBySchoolId = new Map<string, ReportRow[]>();
-    for (const report of reportRows) {
-      reportsBySchoolId.set(report.schoolId, [...(reportsBySchoolId.get(report.schoolId) ?? []), report]);
-    }
-
-    const data = schoolRows.map((school) =>
-      enrichSchool(
-        school,
-        school.sppgId ? sppgById.get(school.sppgId) ?? null : null,
-        school.sppgId ? menusBySppgId.get(school.sppgId) ?? [] : [],
-        reportsBySchoolId.get(school.id) ?? [],
-      ),
-    );
-    
-    return res.status(200).json({ 
-      success: true, 
-      data 
-    });
-  } catch (error) {
-    console.error("Error GET getAllSekolah:", error);
-    return res.status(500).json({ 
-      success: false, 
-      message: "Internal Server Error" 
-    });
-  }
-};
-
 // GET detail sekolah berdasarkan ID + nama SPPG mitra
 export const getSekolahById = async (req: Request, res: Response): Promise<any> => {
   try {
-    const id = req.params.id as string;
-    const school = await getSchoolOrResponse(id, res);
+    const school = await getSchoolOrResponse(getParamString(req.params.id), res);
     if (!school) return;
 
-    let partnerSppg = null;
-    if (school.sppgId) {
-      const [foundSppg] = await db.select().from(sppg).where(eq(sppg.id, school.sppgId));
-      partnerSppg = foundSppg ?? null;
-    }
-
-    const [menuRows, reportRows] = await Promise.all([
+    const [partnerRows, menuRows, reportRows] = await Promise.all([
+      school.sppgId ? db.select().from(sppg).where(eq(sppg.id, school.sppgId)) : Promise.resolve([]),
       school.sppgId ? db.select().from(menus).where(eq(menus.sppgId, school.sppgId)) : Promise.resolve([]),
       db.select().from(schoolReports).where(eq(schoolReports.schoolId, school.id)),
     ]);
-    const data = enrichSchool(school, partnerSppg, menuRows, reportRows);
 
-    return res.status(200).json({ 
-      success: true, 
-      data 
+    const data = enrichSchool(school, partnerRows[0] ?? null, menuRows, reportRows);
+
+    return res.status(200).json({
+      success: true,
+      data,
     });
   } catch (error) {
     console.error("Error GET getSekolahById:", error);
-    return res.status(500).json({ 
-      success: false, 
-      message: "Internal Server Error" 
+    return res.status(500).json({
+      success: false,
+      message: "Internal Server Error",
     });
   }
 };
 
 export const getSekolahSppg = async (req: Request, res: Response): Promise<any> => {
   try {
-    const school = await getSchoolOrResponse(req.params.id as string, res);
+    const school = await getSchoolOrResponse(getParamString(req.params.id), res);
     if (!school) return;
 
     if (!school.sppgId) {
@@ -340,16 +248,18 @@ export const getSekolahSppg = async (req: Request, res: Response): Promise<any> 
 
 export const getSekolahMenuHarian = async (req: Request, res: Response): Promise<any> => {
   try {
-    const school = await getSchoolOrResponse(req.params.id as string, res);
+    const school = await getSchoolOrResponse(getParamString(req.params.id), res);
     if (!school) return;
 
     if (!school.sppgId) return res.status(200).json({ success: true, data: [] });
 
-    const menuRows = await db.select().from(menus).where(eq(menus.sppgId, school.sppgId));
-    const data = [...menuRows]
-      .sort((a, b) => String(b.menuDate).localeCompare(String(a.menuDate)))
-      .slice(0, 7)
-      .map(mapMenuToDailyItem);
+    const menuRows = await db
+      .select()
+      .from(menus)
+      .where(eq(menus.sppgId, school.sppgId))
+      .orderBy(desc(menus.menuDate))
+      .limit(7);
+    const data = menuRows.map(mapMenuToDailyItem);
 
     return res.status(200).json({ success: true, data });
   } catch (error) {
@@ -360,18 +270,13 @@ export const getSekolahMenuHarian = async (req: Request, res: Response): Promise
 
 export const getSekolahDokumentasi = async (req: Request, res: Response): Promise<any> => {
   try {
-    const school = await getSchoolOrResponse(req.params.id as string, res);
+    const school = await getSchoolOrResponse(getParamString(req.params.id), res);
     if (!school) return;
 
     const docs = await db
       .select()
       .from(mealDocumentation)
-      .where(
-        and(
-          eq(mealDocumentation.targetSchoolId, school.id),
-          eq(mealDocumentation.uploadedByRole, "school")
-        )
-      )
+      .where(and(eq(mealDocumentation.targetSchoolId, school.id), eq(mealDocumentation.uploadedByRole, "school")))
       .orderBy(desc(mealDocumentation.createdAt));
 
     return res.status(200).json({ success: true, data: mapDocumentation(docs) });
@@ -383,7 +288,7 @@ export const getSekolahDokumentasi = async (req: Request, res: Response): Promis
 
 export const getSekolahNutrisi = async (req: Request, res: Response): Promise<any> => {
   try {
-    const school = await getSchoolOrResponse(req.params.id as string, res);
+    const school = await getSchoolOrResponse(getParamString(req.params.id), res);
     if (!school) return;
 
     if (!school.sppgId) return res.status(200).json({ success: true, data: mapNutrition(null) });
@@ -398,7 +303,7 @@ export const getSekolahNutrisi = async (req: Request, res: Response): Promise<an
 
 export const getSekolahCatatan = async (req: Request, res: Response): Promise<any> => {
   try {
-    const school = await getSchoolOrResponse(req.params.id as string, res);
+    const school = await getSchoolOrResponse(getParamString(req.params.id), res);
     if (!school) return;
 
     const [reportRows, notificationRows] = await Promise.all([
@@ -418,7 +323,7 @@ export const getSekolahCatatan = async (req: Request, res: Response): Promise<an
 
 export const createSekolahDokumentasi = async (req: Request, res: Response): Promise<any> => {
   try {
-    const school = await getSchoolOrResponse(req.params.id as string, res);
+    const school = await getSchoolOrResponse(getParamString(req.params.id), res);
     if (!school) return;
 
     if (!school.sppgId) {
@@ -458,7 +363,7 @@ export const createSekolahDokumentasi = async (req: Request, res: Response): Pro
 
 export const createSekolahCatatan = async (req: Request, res: Response): Promise<any> => {
   try {
-    const school = await getSchoolOrResponse(req.params.id as string, res);
+    const school = await getSchoolOrResponse(getParamString(req.params.id), res);
     if (!school) return;
 
     if (!school.sppgId) {
@@ -507,7 +412,7 @@ export const getSchoolDashboardSummary = async (req: Request, res: Response): Pr
       });
     }
 
-    const [school] = await db.select().from(schools).where(eq(schools.userId, userId));
+    const school = await getAuthenticatedSchool(userId);
 
     if (!school) {
       return res.status(404).json({
@@ -516,19 +421,19 @@ export const getSchoolDashboardSummary = async (req: Request, res: Response): Pr
       });
     }
 
-    let partnerSppg = null;
-    if (school.sppgId) {
-      const [foundSppg] = await db.select().from(sppg).where(eq(sppg.id, school.sppgId));
-      partnerSppg = foundSppg
-        ? {
-            sppgId: foundSppg.id,
-            sppgName: foundSppg.name,
-            address: foundSppg.address,
-          }
-        : null;
-    }
+    const [partnerRows, reportCountRows] = await Promise.all([
+      school.sppgId ? db.select().from(sppg).where(eq(sppg.id, school.sppgId)) : Promise.resolve([]),
+      db.select({ total: count() }).from(schoolReports).where(eq(schoolReports.schoolId, school.id)),
+    ]);
 
-    const reportCount = await db.select({ id: schoolReports.id }).from(schoolReports).where(eq(schoolReports.schoolId, school.id));
+    const foundSppg = partnerRows[0];
+    const partnerSppg = foundSppg
+      ? {
+          sppgId: foundSppg.id,
+          sppgName: foundSppg.name,
+          address: foundSppg.address,
+        }
+      : null;
 
     return res.status(200).json({
       success: true,
@@ -536,7 +441,7 @@ export const getSchoolDashboardSummary = async (req: Request, res: Response): Pr
         schoolName: school.schoolName,
         address: school.address,
         partnerSppg,
-        totalReports: reportCount.length,
+        totalReports: reportCountRows[0]?.total ?? 0,
       },
     });
   } catch (error) {

@@ -1,46 +1,27 @@
 import { Request, Response } from "express";
-import { db } from "../db"; 
-import { and, eq, inArray } from "drizzle-orm";
+import { and, count, desc, eq, inArray } from "drizzle-orm";
+import { db } from "../db";
 import { mealDocumentation, menus, schoolReports, schools, sppg } from "../db/skema";
 import { isUuid } from "../utils/uuid";
-import { cloudinary } from "../config/cloudinary";
+import {
+  averageRating,
+  CloudinaryMulterFile,
+  createStudentCount,
+  formatDateLabel,
+  resolveCloudinaryImageUrl,
+} from "../utils/formatters";
+import { getAuthenticatedSppg, getParamString, invalidUuidResponse } from "../utils/request";
 
 type SppgRow = typeof sppg.$inferSelect;
 type SchoolRow = typeof schools.$inferSelect;
 type MenuRow = typeof menus.$inferSelect;
 type ReportRow = typeof schoolReports.$inferSelect;
 
-const formatDateLabel = (dateValue: string | Date) => {
-  const date = new Date(dateValue);
-  if (Number.isNaN(date.getTime())) return "-";
-  return date.toLocaleDateString("id-ID", {
-    weekday: "long",
-    day: "2-digit",
-    month: "long",
-  });
-};
-
-const getLocalDateKey = (value: string | Date | null | undefined) => {
-  if (!value) return null;
-
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return null;
-
-  const year = parsed.getFullYear();
-  const month = String(parsed.getMonth() + 1).padStart(2, "0");
-  const day = String(parsed.getDate()).padStart(2, "0");
-
+const getLocalDateKey = (value: Date) => {
+  const year = value.getFullYear();
+  const month = String(value.getMonth() + 1).padStart(2, "0");
+  const day = String(value.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
-};
-
-const averageRating = (reports: ReportRow[], fallback = 4.8) => {
-  const ratings = reports
-    .map((report) => report.rating)
-    .filter((rating): rating is number => typeof rating === "number");
-
-  if (!ratings.length) return fallback;
-  const total = ratings.reduce((sum, rating) => sum + rating, 0);
-  return Number((total / ratings.length).toFixed(1));
 };
 
 const latestMenu = (menuRows: MenuRow[]) =>
@@ -58,20 +39,7 @@ const mapWeeklyMenu = (menuRows: MenuRow[]) =>
     }));
 
 const mapSchoolForSppgProfile = (school: SchoolRow) => {
-  if (typeof school.studentCount === "number") {
-    return {
-      ...school,
-      name: school.schoolName,
-      location: school.address,
-      siswaTotal: school.studentCount,
-      image: school.photoUrl,
-      photoUrl: school.photoUrl,
-      imageUrl: school.photoUrl,
-    };
-  }
-
-  const seed = Number(school.npsn.slice(-2));
-  const studentCount = Number.isFinite(seed) ? 300 + seed * 4 : 360;
+  const studentCount = createStudentCount(school);
 
   return {
     ...school,
@@ -97,11 +65,9 @@ const enrichSppg = (
     sppgData.distributedPortions ??
     Math.min(
       sppgData.capacityPerDay ?? 0,
-      servedSchools.reduce((total, school) => {
-        const seed = Number(school.npsn.slice(-2));
-        return total + (school.studentCount ?? (Number.isFinite(seed) ? 300 + seed * 4 : 360));
-      }, 0),
+      servedSchools.reduce((total, school) => total + createStudentCount(school), 0),
     );
+  const rating = averageRating(reports);
 
   return {
     ...sppgData,
@@ -114,15 +80,17 @@ const enrichSppg = (
     schoolsServed: totalPartnerSchools,
     distributedPortions,
     totalDistributedPortions: distributedPortions,
-    rating: averageRating(reports),
-    averageRating: averageRating(reports),
+    rating,
+    averageRating: rating,
     photoUrl: sppgData.photoUrl,
     imageUrl: sppgData.photoUrl,
     image: sppgData.photoUrl,
     description: `Unit SPPG aktif dengan kapasitas ${sppgData.capacityPerDay ?? 0} porsi per hari.`,
     longDescription: `${sppgData.name} melayani distribusi makan bergizi untuk ${totalPartnerSchools} sekolah mitra di wilayah sekitar ${sppgData.address}.`,
     staffCount: sppgData.staffCount ?? Math.max(12, Math.ceil((sppgData.capacityPerDay ?? 0) / 250)),
-    menuPeriod: menuRows.length ? `${formatDateLabel(menuRows[0].menuDate)} - ${formatDateLabel(menuRows[menuRows.length - 1].menuDate)}` : "-",
+    menuPeriod: menuRows.length
+      ? `${formatDateLabel(menuRows[0].menuDate)} - ${formatDateLabel(menuRows[menuRows.length - 1].menuDate)}`
+      : "-",
     nutrition: {
       calories: menu?.calories ?? "-",
       protein: menu?.protein ?? "-",
@@ -136,7 +104,7 @@ const enrichSppg = (
 };
 
 // GET semua data SPPG
-export const getAllSppg = async (req: Request, res: Response): Promise<any> => {
+export const getAllSppg = async (_req: Request, res: Response): Promise<any> => {
   try {
     const [sppgRows, schoolRows, menuRows, reportRows] = await Promise.all([
       db.select().from(sppg),
@@ -169,16 +137,16 @@ export const getAllSppg = async (req: Request, res: Response): Promise<any> => {
         reportsBySppgId.get(item.id) ?? [],
       ),
     );
-    
-    return res.status(200).json({ 
-      success: true, 
-      data 
+
+    return res.status(200).json({
+      success: true,
+      data,
     });
   } catch (error) {
     console.error("Error GET getAllSppg:", error);
-    return res.status(500).json({ 
-      success: false, 
-      message: "Internal Server Error" 
+    return res.status(500).json({
+      success: false,
+      message: "Internal Server Error",
     });
   }
 };
@@ -186,21 +154,18 @@ export const getAllSppg = async (req: Request, res: Response): Promise<any> => {
 // GET detail SPPG berdasarkan ID + list sekolah yang dilayani
 export const getSppgById = async (req: Request, res: Response): Promise<any> => {
   try {
-    const id = req.params.id;
- 
+    const id = getParamString(req.params.id);
+
     if (!isUuid(id)) {
-      return res.status(400).json({ 
-        success: false, 
-        message: "Format ID SPPG tidak valid" 
-      });
+      return invalidUuidResponse(res, "ID SPPG");
     }
 
     const [sppgData] = await db.select().from(sppg).where(eq(sppg.id, id));
 
     if (!sppgData) {
-      return res.status(404).json({ 
-        success: false, 
-        message: "Data SPPG tidak ditemukan" 
+      return res.status(404).json({
+        success: false,
+        message: "Data SPPG tidak ditemukan",
       });
     }
 
@@ -211,15 +176,15 @@ export const getSppgById = async (req: Request, res: Response): Promise<any> => 
     ]);
     const data = enrichSppg(sppgData, servedSchools, menuRows, reportRows);
 
-    return res.status(200).json({ 
-      success: true, 
-      data 
+    return res.status(200).json({
+      success: true,
+      data,
     });
   } catch (error) {
     console.error("Error GET getSppgById:", error);
-    return res.status(500).json({ 
-      success: false, 
-      message: "Internal Server Error" 
+    return res.status(500).json({
+      success: false,
+      message: "Internal Server Error",
     });
   }
 };
@@ -235,7 +200,7 @@ export const getSppgDashboardSummary = async (req: Request, res: Response): Prom
       });
     }
 
-    const [sppgData] = await db.select().from(sppg).where(eq(sppg.userId, userId));
+    const sppgData = await getAuthenticatedSppg(userId);
 
     if (!sppgData) {
       return res.status(404).json({
@@ -244,16 +209,18 @@ export const getSppgDashboardSummary = async (req: Request, res: Response): Prom
       });
     }
 
-    const partnerSchools = await db.select({ id: schools.id }).from(schools).where(eq(schools.sppgId, sppgData.id));
-    const todayMenus = await db.select({ id: menus.id }).from(menus).where(eq(menus.sppgId, sppgData.id));
+    const [[partnerSchoolCount], [menuCount]] = await Promise.all([
+      db.select({ total: count() }).from(schools).where(eq(schools.sppgId, sppgData.id)),
+      db.select({ total: count() }).from(menus).where(eq(menus.sppgId, sppgData.id)),
+    ]);
 
     return res.status(200).json({
       success: true,
       data: {
         sppgName: sppgData.name,
         operationalStatus: sppgData.status,
-        totalPartnerSchools: partnerSchools.length,
-        totalMenus: todayMenus.length,
+        totalPartnerSchools: partnerSchoolCount?.total ?? 0,
+        totalMenus: menuCount?.total ?? 0,
       },
     });
   } catch (error) {
@@ -289,30 +256,14 @@ const parseTargetSchoolIds = (value: unknown): string[] => {
   return [];
 };
 
-const isHttpUrl = (value: string) => /^https?:\/\//i.test(value);
-
-const resolveCloudinaryImageUrl = (
-  file?: Express.Multer.File & { secure_url?: string; path?: string; url?: string; filename?: string; public_id?: string }
-) => {
-  const directUrl = file?.secure_url ?? file?.path ?? (file as any)?.url ?? null;
-  if (directUrl && isHttpUrl(directUrl)) return directUrl;
-
-  const publicId = file?.public_id ?? (file as any)?.filename ?? null;
-  if (publicId && typeof publicId === "string") {
-    const builtUrl = cloudinary.url(publicId, { secure: true });
-    if (builtUrl && isHttpUrl(builtUrl)) return builtUrl;
-  }
-
-  return null;
-};
-
 export const createMealDocumentation = async (req: Request, res: Response): Promise<any> => {
   try {
     const userId = req.user?.id;
-    const productionDate = typeof req.body.productionDate === "string" && req.body.productionDate.trim()
-      ? req.body.productionDate.trim()
-      : new Date().toISOString().slice(0, 10);
-    const file = req.file as Express.Multer.File & { secure_url?: string; path?: string; url?: string; filename?: string; public_id?: string } | undefined;
+    const productionDate =
+      typeof req.body.productionDate === "string" && req.body.productionDate.trim()
+        ? req.body.productionDate.trim()
+        : new Date().toISOString().slice(0, 10);
+    const file = req.file as CloudinaryMulterFile | undefined;
     const photoUrl = resolveCloudinaryImageUrl(file);
     const notes = String(req.body.notes ?? req.body.caption ?? "Dokumentasi menu").trim() || "Dokumentasi menu";
     const targetSchoolIds = parseTargetSchoolIds(req.body.targetSchoolIds);
@@ -326,7 +277,7 @@ export const createMealDocumentation = async (req: Request, res: Response): Prom
       return res.status(400).json({ success: false, message: "Upload foto ke Cloudinary gagal. Coba unggah ulang." });
     }
 
-    const [sppgData] = await db.select().from(sppg).where(eq(sppg.userId, userId));
+    const sppgData = await getAuthenticatedSppg(userId);
 
     if (!sppgData) {
       return res.status(404).json({ success: false, message: "Data SPPG milik user ini tidak ditemukan" });
@@ -345,7 +296,7 @@ export const createMealDocumentation = async (req: Request, res: Response): Prom
       .returning();
 
     const existingMenus = await db
-      .select()
+      .select({ id: menus.id })
       .from(menus)
       .where(and(eq(menus.sppgId, sppgData.id), eq(menus.menuDate, productionDate)));
 
@@ -377,39 +328,48 @@ export const getMealDocumentationHistory = async (req: Request, res: Response): 
       return res.status(401).json({ success: false, message: "Unauthorized" });
     }
 
-    const [sppgData] = await db.select().from(sppg).where(eq(sppg.userId, userId));
+    const sppgData = await getAuthenticatedSppg(userId);
     if (!sppgData) {
       return res.status(404).json({ success: false, message: "Data SPPG milik user ini tidak ditemukan" });
     }
 
-    const todayKey = getLocalDateKey(new Date()) ?? new Date().toISOString().slice(0, 10);
+    const todayKey = getLocalDateKey(new Date());
 
-    const [docRows, schoolRows] = await Promise.all([
-      db
-        .select()
-        .from(mealDocumentation)
-        .where(and(eq(mealDocumentation.sppgId, sppgData.id), eq(mealDocumentation.uploadedByRole, "sppg"))),
-      db.select().from(schools),
-    ]);
+    const docRows = await db
+      .select()
+      .from(mealDocumentation)
+      .where(
+        and(
+          eq(mealDocumentation.sppgId, sppgData.id),
+          eq(mealDocumentation.uploadedByRole, "sppg"),
+          eq(mealDocumentation.productionDate, todayKey),
+        ),
+      )
+      .orderBy(desc(mealDocumentation.createdAt))
+      .limit(20);
 
-    const schoolById = new Map(schoolRows.map((row) => [row.id, row]));
+    const targetSchoolIds = Array.from(
+      new Set(docRows.map((row) => row.targetSchoolId).filter((id): id is string => Boolean(id))),
+    );
 
-    const data = docRows
-      .filter((row) => getLocalDateKey(row.productionDate) === todayKey)
-      .map((row) => {
-        const targetSchool = row.targetSchoolId ? schoolById.get(row.targetSchoolId) ?? null : null;
-        return {
-          id: `school-doc-${row.id}`,
-          photoUrl: row.photoUrl,
-          notes: row.notes ?? "Dokumentasi menu",
-          productionDate: row.productionDate,
-          createdAt: row.createdAt,
-          schoolId: row.targetSchoolId,
-          schoolName: targetSchool?.schoolName ?? "Sekolah",
-        };
-      })
-      .sort((a, b) => new Date(String(b.createdAt)).getTime() - new Date(String(a.createdAt)).getTime())
-      .slice(0, 20);
+    const schoolRows = targetSchoolIds.length
+      ? await db
+          .select({ id: schools.id, schoolName: schools.schoolName })
+          .from(schools)
+          .where(inArray(schools.id, targetSchoolIds))
+      : [];
+
+    const schoolById = new Map(schoolRows.map((row) => [row.id, row.schoolName]));
+
+    const data = docRows.map((row) => ({
+      id: `school-doc-${row.id}`,
+      photoUrl: row.photoUrl,
+      notes: row.notes ?? "Dokumentasi menu",
+      productionDate: row.productionDate,
+      createdAt: row.createdAt,
+      schoolId: row.targetSchoolId,
+      schoolName: (row.targetSchoolId ? schoolById.get(row.targetSchoolId) : undefined) ?? "Sekolah",
+    }));
 
     return res.status(200).json({ success: true, data });
   } catch (error) {

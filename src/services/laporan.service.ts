@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { db } from "../db";
 import { schoolReports } from "../db/skema";
 import { CreateLaporanDTO, LaporanFilters } from "../types/laporan.type";
@@ -19,17 +19,20 @@ export const createLaporanService = async (data: CreateLaporanDTO) => {
 };
 
 export const getSemuaLaporanService = async (filters: LaporanFilters = {}) => {
-  let result = await db.select().from(schoolReports);
+  const conditions = [];
 
   if (filters.sppgId) {
-    result = result.filter((report) => report.sppgId === filters.sppgId);
-  }
-  
-  if (filters.schoolId) {
-    result = result.filter((report) => report.schoolId === filters.schoolId);
+    conditions.push(eq(schoolReports.sppgId, filters.sppgId));
   }
 
-  return result;
+  if (filters.schoolId) {
+    conditions.push(eq(schoolReports.schoolId, filters.schoolId));
+  }
+
+  const query = db.select().from(schoolReports);
+  const filteredQuery = conditions.length > 0 ? query.where(and(...conditions)) : query;
+
+  return filteredQuery.orderBy(desc(schoolReports.submittedAt));
 };
 
 export const getLaporanByIdService = async (id: string) => {

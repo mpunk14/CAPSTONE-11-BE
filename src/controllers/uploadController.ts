@@ -1,11 +1,9 @@
 import { Request, Response } from "express";
-import { cloudinary } from "../config/cloudinary";
-
-const isHttpUrl = (value: string) => /^https?:\/\//i.test(value);
+import { CloudinaryMulterFile, resolveCloudinaryImageUrl } from "../utils/formatters";
 
 export const testUpload = async (req: Request, res: Response): Promise<any> => {
   try {
-    const file = req.file as Express.Multer.File | undefined;
+    const file = req.file as CloudinaryMulterFile | undefined;
 
     if (!file) {
       return res.status(400).json({
@@ -14,17 +12,9 @@ export const testUpload = async (req: Request, res: Response): Promise<any> => {
       });
     }
 
-    const cloudinaryFile = file as Express.Multer.File & { path?: string; secure_url?: string; public_id?: string; filename?: string };
-    let imageUrl = cloudinaryFile.secure_url ?? cloudinaryFile.path ?? null;
+    const imageUrl = resolveCloudinaryImageUrl(file);
 
-    if (!imageUrl || !isHttpUrl(imageUrl)) {
-      const publicId = cloudinaryFile.public_id ?? cloudinaryFile.filename ?? null;
-      if (publicId) {
-        imageUrl = cloudinary.url(publicId, { secure: true });
-      }
-    }
-
-    if (!imageUrl || !isHttpUrl(imageUrl)) {
+    if (!imageUrl) {
       return res.status(400).json({
         success: false,
         message: "Upload gambar ke Cloudinary gagal. Coba unggah ulang.",
@@ -34,7 +24,7 @@ export const testUpload = async (req: Request, res: Response): Promise<any> => {
     return res.status(201).json({
       success: true,
       imageUrl,
-      publicId: cloudinaryFile.public_id,
+      publicId: file.public_id,
     });
   } catch (error) {
     return res.status(500).json({

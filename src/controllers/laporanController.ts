@@ -1,18 +1,8 @@
 import { Request, Response } from "express";
-import { eq } from "drizzle-orm";
-import { db } from "../db";
-import { schools } from "../db/skema";
 import { createLaporanService, getSemuaLaporanService, getLaporanByIdService } from "../services/laporan.service";
 import { LaporanStatus } from "../types/laporan.type";
 import { isUuid } from "../utils/uuid";
-
-const allowedStatuses: LaporanStatus[] = ["submitted", "received", "reviewed"];
-
-const getString = (value: unknown): string | undefined => {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
-  return undefined;
-};
+import { getAuthenticatedSchool, getParamString, getQueryString, invalidUuidResponse } from "../utils/request";
 
 const parseRating = (value: unknown): number | null | undefined => {
   if (value === undefined || value === null || value === "") return undefined;
@@ -39,7 +29,7 @@ export const createLaporan = async (req: Request, res: Response): Promise<any> =
       return res.status(400).json({ success: false, message: "Rating harus berupa angka 1 sampai 5" });
     }
 
-    const [school] = await db.select().from(schools).where(eq(schools.userId, userId));
+    const school = await getAuthenticatedSchool(userId);
 
     if (!school) {
       return res.status(404).json({ success: false, message: "Data sekolah milik user ini tidak ditemukan" });
@@ -62,7 +52,7 @@ export const createLaporan = async (req: Request, res: Response): Promise<any> =
     return res.status(201).json({
       success: true,
       message: "Laporan berhasil dibuat",
-      data: result
+      data: result,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Internal Server Error" });
@@ -71,22 +61,25 @@ export const createLaporan = async (req: Request, res: Response): Promise<any> =
 
 export const getLaporan = async (req: Request, res: Response): Promise<any> => {
   try {
-    const sppgId = getString(req.query.sppgId) ?? getString(req.query.sppg_id);
-    const schoolId = getString(req.query.schoolId) ?? getString(req.query.school_id) ?? getString(req.query.sekolah_id);
+    const sppgId = getQueryString(req.query.sppgId) ?? getQueryString(req.query.sppg_id);
+    const schoolId =
+      getQueryString(req.query.schoolId) ??
+      getQueryString(req.query.school_id) ??
+      getQueryString(req.query.sekolah_id);
 
     if (sppgId && !isUuid(sppgId)) {
-      return res.status(400).json({ success: false, message: "Format ID SPPG tidak valid" });
+      return invalidUuidResponse(res, "ID SPPG");
     }
 
     if (schoolId && !isUuid(schoolId)) {
-      return res.status(400).json({ success: false, message: "Format ID Sekolah tidak valid" });
+      return invalidUuidResponse(res, "ID Sekolah");
     }
 
     const result = await getSemuaLaporanService({ sppgId, schoolId });
 
     return res.status(200).json({
       success: true,
-      data: result
+      data: result,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Internal Server Error" });
@@ -95,10 +88,10 @@ export const getLaporan = async (req: Request, res: Response): Promise<any> => {
 
 export const getLaporanById = async (req: Request, res: Response): Promise<any> => {
   try {
-    const id = req.params.id as string;
+    const id = getParamString(req.params.id);
 
     if (!isUuid(id)) {
-      return res.status(400).json({ success: false, message: "Format ID tidak valid" });
+      return invalidUuidResponse(res, "ID");
     }
 
     const result = await getLaporanByIdService(id);
@@ -109,7 +102,7 @@ export const getLaporanById = async (req: Request, res: Response): Promise<any> 
 
     return res.status(200).json({
       success: true,
-      data: result
+      data: result,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Internal Server Error" });
